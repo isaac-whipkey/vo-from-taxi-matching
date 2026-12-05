@@ -1,0 +1,10 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store
+
+# Video is 1.2 GB, over GitHub's 100 MB file limit
+data/
