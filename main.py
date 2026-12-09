@@ -4,6 +4,9 @@ import numpy as np
 start = 21060          # first t to process (0-based, inclusive)
 end   = 25920          # exclusive bound: both t and t+step must be < end
 step  = 1              # frame stride
+MIN_ECC        = 0.90  # treat ECC fits scoring below this as failures
+MIN_NORMAL_DOT = 0.95  # chosen normal must be within ~18 deg of the expected ground normal
+CAM_HEIGHT = 1.5
 
 def corridor_mask(shape, vp_xy, y_top, y_bot, k=None, half_w_top=None):
     """Perspective trapezoid for a road/runway. Give either half_w_top or k."""
@@ -32,30 +35,72 @@ cap = cv2.VideoCapture("./data/2026-03-20_video_blackfly.mp4")
 if not cap.isOpened():
     raise RuntimeError("could not open video")
 
+fps = cap.get(cv2.CAP_PROP_FPS)
+
 cap.set(cv2.CAP_PROP_POS_FRAMES, start)
 ret, frame_t = cap.read()              # frame(start)
 if not ret:
     raise RuntimeError(f"could not read frame {start}")
 
-# Mask geometry depends only on frame size, so build it once.
 h, w = frame_t.shape[:2]
+vp_xy = (0.47 * w, 0.43 * h)
 mask, pts = corridor_mask(
     frame_t.shape,
-    vp_xy=(0.47 * w, 0.43 * h),
+    vp_xy=vp_xy,
     y_top=0.49 * h,
     y_bot=h - 1,
     k=3.2,
 )
 
-H = np.eye(3, dtype=np.float32)        # 3x3 identity for homography
-H_prev = np.eye(3, dtype=np.float32)
+# Create K matrix, specify intrinsics and distortion from calibration
+fx, fy = 1091.0, 1091.0
+cx = 788.9 - 1.0  # 787.9
+cy = 612.7 - 1.0  # 611.7
 
-criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 1e-6)
+K = np.array([
+    [fx,  0.0, cx],
+    [0.0, fy,  cy],
+    [0.0, 0.0, 1.0],
+], dtype=np.float64)
 
+# Expected ground normal in camera coords (x right, y down, z forward).
+# The horizon (vp) sits above the principal point when the camera is pitched down.
+pitch = np.arctan((cy - vp_xy[1]) / fy)
+n_ground = np.array([0.0, np.cos(pitch), np.sin(pitch)])
+
+# OpenCV distortion order: [k1, k2, p1, p2, k3]
+dist_coeffs = np.array(
+    [-0.3217, 0.1410, 0.00004, -0.00022, -0.03554],
+    dtype=np.float64,
+)
+
+# Precompute undistortion maps once
+map1, map2 = cv2.initUndistortRectifyMap(
+    K, dist_coeffs, None, K, (w, h), cv2.CV_32FC1
+)
+valid_mask = cv2.remap(
+    np.full((h, w), 255, np.uint8), map1, map2, cv2.INTER_NEAREST
+)
+mask = cv2.bitwise_and(mask, valid_mask)
+
+# Reference points inside the mask for disambiguating the 4 solutions
+ys, xs = np.where(mask > 0)
+sample = np.linspace(0, len(xs) - 1, 30, dtype=int)
+ref_pts1 = np.column_stack([xs[sample], ys[sample]]).astype(np.float32).reshape(-1, 1, 2)
+ref_norm1 = cv2.undistortPoints(ref_pts1, K, None)
+
+criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, 1e-5)
+
+frame_t = cv2.remap(frame_t, map1, map2, cv2.INTER_LINEAR)
 gray_t = cv2.cvtColor(frame_t, cv2.COLOR_BGR2GRAY)
-idx = start                            # idx == frame number of frame_t
-while idx + step <= end:
-    # advance the decoder from idx to idx + step
+
+H_prev = np.eye(3, dtype=np.float32)
+idx = start
+n_read = 0
+
+rows = []
+
+while idx + step < end:
     eof = False
     for _ in range(step - 1):
         if not cap.grab():
@@ -64,40 +109,80 @@ while idx + step <= end:
     if eof:
         break
 
-    ret, frame_tk = cap.read()         # frame(idx + step)
+    ret, frame_tk = cap.read()
     if not ret:
         break
 
-    # ---- process the pair (frame_t, frame_tk) ----
+    n_read += 1
+
+    frame_tk = cv2.remap(frame_tk, map1, map2, cv2.INTER_LINEAR)
     gray_tk = cv2.cvtColor(frame_tk, cv2.COLOR_BGR2GRAY)
 
-    H = H_prev.copy()                 # warm start instead of np.eye(3)
+    H = H_prev.copy()
     try:
         correlation, H = cv2.findTransformECC(
-            gray_t, gray_tk, H, cv2.MOTION_HOMOGRAPHY,
-            criteria, mask, 5)
-        H_prev = H.copy()
+            gray_t, gray_tk, H, cv2.MOTION_HOMOGRAPHY, criteria, mask, 5
+        )
     except cv2.error:
         correlation = None
-        H = H_prev.copy()             # keep the last good estimate
 
-    
+    if correlation is None or correlation < MIN_ECC:   # low score counts as a failure too
+        correlation = None
+        H_prev = np.eye(3, dtype=np.float32)  # don't poison next frame
+    else:
+        H_prev = H.copy()
 
+    R_best = t_best = n_best = v = yaw_rate = None
+
+    if correlation is not None:
+        H64 = H.astype(np.float64)
+        _, Rs, ts, normals = cv2.decomposeHomographyMat(H64, K)
+
+        ref_pts2 = cv2.perspectiveTransform(ref_pts1, H64)
+        ref_norm2 = cv2.undistortPoints(ref_pts2, K, None)
+
+        valid_idx = cv2.filterHomographyDecompByVisibleRefpoints(
+            Rs, normals, ref_norm1, ref_norm2
+        )
+
+        if valid_idx is not None and len(valid_idx) > 0:
+            cand = valid_idx.ravel().astype(int)
+            i = max(cand, key=lambda j: float(normals[j].ravel() @ n_ground))
+            if float(normals[i].ravel() @ n_ground) > MIN_NORMAL_DOT:
+                R_best, t_best, n_best = Rs[i], ts[i], normals[i]
+                c_over_d = -R_best.T @ t_best
+                v = np.linalg.norm(c_over_d) * CAM_HEIGHT * (fps / step) * 3.6
+
+        if len(Rs) == 1 and not np.any(ts[0]):
+            R_best, v = Rs[0], 0.0   # stopped: OpenCV reports no translation
+
+        if R_best is not None:
+            rvec, _ = cv2.Rodrigues(R_best)
+            yaw_rate = np.degrees(-rvec.ravel() @ n_ground) * (fps / step)   # deg/s, + = right
+
+    speed = f"{v:.1f} km/h" if v is not None else "n/a"
+    yaw = f"{yaw_rate:+.2f} deg/s" if yaw_rate is not None else "n/a"
     score = f"{correlation:.4f}" if correlation is not None else "failed"
+    print(f"pair {idx} -> {idx + step}  ECC {score}  v {speed}  yaw {yaw}")
 
-    if correlation is None or idx % 100 == 0:
-        print(f"pair {idx} -> {idx + step}  ECC {score}")
+    rows.append((idx, idx + step,
+                 np.nan if v is None else v,
+                 np.nan if yaw_rate is None else yaw_rate))
 
-    if idx % 5 == 0:
+    if n_read % 5 == 0:
         result = cv2.bitwise_and(frame_tk, frame_tk, mask=mask)
         preview = cv2.resize(result, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        cv2.putText(preview, speed, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
+        cv2.putText(preview, yaw, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
         cv2.imshow("frame", preview)
         if cv2.waitKey(1) & 0xFF == ord('q'):
             break
 
-    # slide the window
     idx += step
-    gray_t = gray_tk       
+    gray_t = gray_tk
+
+np.savetxt(f"vo_step{step}.csv", rows, delimiter=",", fmt=["%d", "%d", "%.4f", "%.4f"],
+           header="frame_t,frame_tk,speed_kmh,yaw_dps", comments="")
 
 cap.release()
 cv2.destroyAllWindows()
