@@ -10,7 +10,13 @@ WEEK = 2410             # same week as the truth CSV
 def stamp(m):
     return m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
 
-with AnyReader([Path(sys.argv[1])]) as bag:
+path = Path(sys.argv[1])
+# Messages are zstd-compressed one by one, and only metadata.yaml says so,
+# so open the bag folder even when given the .mcap inside it.
+if path.suffix == ".mcap" and (path.parent / "metadata.yaml").exists():
+    path = path.parent
+
+with AnyReader([path]) as bag:
     def read(topic):
         conns = [c for c in bag.connections if c.topic == topic]
         for conn, _, raw in bag.messages(connections=conns):
@@ -33,12 +39,17 @@ with AnyReader([Path(sys.argv[1])]) as bag:
 utc = cam - np.polyval(fit, cam - pc[0])
 tow = utc + LEAP - GPS_EPOCH - WEEK * 604800
 
+# Number frames as the mp4 does: bag image i is video frame i + 1
+# (measured with check_frames.py on the 2026-03-20 recording).
+VIDEO_OFFSET = 1
+
 with open("frames.csv", "w", newline="") as f:
     w = csv.writer(f)
     w.writerow(["frame", "gps_tow_s"])
-    w.writerows((i, f"{t:.4f}") for i, t in enumerate(tow))
+    w.writerows((i + VIDEO_OFFSET, f"{t:.4f}") for i, t in enumerate(tow))
 
 gap = np.diff(tow)
 print(f"{len(tow)} images, median gap {np.median(gap)*1000:.1f} ms, gaps over 50 ms: {np.sum(gap > 0.05)}")
-if len(tow) >= 25920:
-    print(f"frame 21060: {tow[21060]:.2f}   frame 25919: {tow[25919]:.2f}")
+if len(tow) + VIDEO_OFFSET >= 25920:
+    print(f"video frame 21060: {tow[21060 - VIDEO_OFFSET]:.2f}   "
+          f"video frame 25919: {tow[25919 - VIDEO_OFFSET]:.2f}")
