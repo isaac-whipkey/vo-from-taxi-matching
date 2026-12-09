@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+from collections import Counter
 
 start = 21060          # first t to process (0-based, inclusive)
 end   = 25920          # exclusive bound: both t and t+step must be < end
@@ -31,7 +32,20 @@ def corridor_mask(shape, vp_xy, y_top, y_bot, k=None, half_w_top=None):
     return mask, pts
 
 
-cap = cv2.VideoCapture("./data/2026-03-20_video_blackfly.mp4")
+def pick_ground_solution(Rs, normals, ref_norm1, ref_norm2, n_ground):
+    """Returns (index or None, n_visible, best_alignment)."""
+    visible = cv2.filterHomographyDecompByVisibleRefpoints(Rs, normals, ref_norm1, ref_norm2)
+    if visible is None or len(visible) == 0:
+        return None, 0, float("nan")
+
+    candidates = visible.ravel().astype(int)
+    alignment = [float(normals[j].ravel() @ n_ground) for j in candidates]
+    k = int(np.argmax(alignment))
+    chosen = candidates[k] if alignment[k] > MIN_NORMAL_DOT else None
+    return chosen, len(candidates), alignment[k]
+
+
+cap =cv2.VideoCapture("./data/2026-03-20_video_blackfly.mp4")
 if not cap.isOpened():
     raise RuntimeError("could not open video")
 
@@ -65,7 +79,8 @@ K = np.array([
 
 # Expected ground normal in camera coords (x right, y down, z forward).
 # The horizon (vp) sits above the principal point when the camera is pitched down.
-pitch = np.arctan((cy - vp_xy[1]) / fy)
+#pitch = np.arctan((cy - vp_xy[1]) / fy)
+pitch = 0
 n_ground = np.array([0.0, np.cos(pitch), np.sin(pitch)])
 
 # OpenCV distortion order: [k1, k2, p1, p2, k3]
@@ -99,6 +114,7 @@ idx = start
 n_read = 0
 
 rows = []
+reject_counts = Counter()
 
 while idx + step < end:
     eof = False
@@ -119,51 +135,52 @@ while idx + step < end:
     gray_tk = cv2.cvtColor(frame_tk, cv2.COLOR_BGR2GRAY)
 
     H = H_prev.copy()
+    ecc_raw = None                       # raw score; stays None if the solver threw
     try:
-        correlation, H = cv2.findTransformECC(
+        ecc_raw, H = cv2.findTransformECC(
             gray_t, gray_tk, H, cv2.MOTION_HOMOGRAPHY, criteria, mask, 5
         )
     except cv2.error:
-        correlation = None
+        pass
 
-    if correlation is None or correlation < MIN_ECC:   # low score counts as a failure too
-        correlation = None
-        H_prev = np.eye(3, dtype=np.float32)  # don't poison next frame
+    ecc_ok = ecc_raw is not None and ecc_raw >= MIN_ECC
+    H_prev = H.copy() if ecc_ok else np.eye(3, dtype=np.float32)   # don't poison next frame
+
+    R_best = v = yaw_rate = None
+    why = ""
+
+    if not ecc_ok:
+        why = "ECC error" if ecc_raw is None else f"ECC {ecc_raw:.3f} < {MIN_ECC}"
+        reject_counts["ecc"] += 1
     else:
-        H_prev = H.copy()
-
-    R_best = t_best = n_best = v = yaw_rate = None
-
-    if correlation is not None:
         H64 = H.astype(np.float64)
         _, Rs, ts, normals = cv2.decomposeHomographyMat(H64, K)
 
         ref_pts2 = cv2.perspectiveTransform(ref_pts1, H64)
         ref_norm2 = cv2.undistortPoints(ref_pts2, K, None)
 
-        valid_idx = cv2.filterHomographyDecompByVisibleRefpoints(
-            Rs, normals, ref_norm1, ref_norm2
-        )
-
-        if valid_idx is not None and len(valid_idx) > 0:
-            cand = valid_idx.ravel().astype(int)
-            i = max(cand, key=lambda j: float(normals[j].ravel() @ n_ground))
-            if float(normals[i].ravel() @ n_ground) > MIN_NORMAL_DOT:
-                R_best, t_best, n_best = Rs[i], ts[i], normals[i]
-                c_over_d = -R_best.T @ t_best
-                v = np.linalg.norm(c_over_d) * CAM_HEIGHT * (fps / step) * 3.6
+        best, n_vis, dot = pick_ground_solution(Rs, normals, ref_norm1, ref_norm2, n_ground)
+        if best is None:
+            why = f"{n_vis} visible, best normal dot {dot:.3f} (need > {MIN_NORMAL_DOT})"
+            reject_counts["normal"] += 1
+        else:
+            R_best = Rs[best]
+            cam_shift_over_height = np.linalg.norm(-R_best.T @ ts[best])
+            v = cam_shift_over_height * CAM_HEIGHT * (fps / step) * 3.6
+            reject_counts["ok"] += 1
 
         if len(Rs) == 1 and not np.any(ts[0]):
-            R_best, v = Rs[0], 0.0   # stopped: OpenCV reports no translation
+            R_best, v, why = Rs[0], 0.0, ""   # stopped: OpenCV reports no translation
 
         if R_best is not None:
             rvec, _ = cv2.Rodrigues(R_best)
-            yaw_rate = np.degrees(-rvec.ravel() @ n_ground) * (fps / step)   # deg/s, + = right
+            yaw_rate = np.degrees(-rvec.ravel() @ n_ground) * (fps / step)
 
     speed = f"{v:.1f} km/h" if v is not None else "n/a"
     yaw = f"{yaw_rate:+.2f} deg/s" if yaw_rate is not None else "n/a"
-    score = f"{correlation:.4f}" if correlation is not None else "failed"
-    print(f"pair {idx} -> {idx + step}  ECC {score}  v {speed}  yaw {yaw}")
+    score = f"{ecc_raw:.4f}" if ecc_raw is not None else "error"
+    print(f"pair {idx} -> {idx + step}  ECC {score}  v {speed}  yaw {yaw}"
+          + (f"  [{why}]" if why else ""))
 
     rows.append((idx, idx + step,
                  np.nan if v is None else v,
@@ -186,3 +203,5 @@ np.savetxt(f"vo_step{step}.csv", rows, delimiter=",", fmt=["%d", "%d", "%.4f", "
 
 cap.release()
 cv2.destroyAllWindows()
+
+print(dict(reject_counts))   # e.g. {'ok': 1200, 'normal': 3100, 'ecc': 40}
