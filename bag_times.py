@@ -29,7 +29,6 @@ with AnyReader([path]) as bag:
             continue
             
         h = m.nov_header
-        h = m.nov_header
         utc = GPS_EPOCH + h.gps_week_number * 604800 + h.gps_week_milliseconds / 1000 - LEAP
         pc.append(stamp(m))
         err.append(stamp(m) - utc)
