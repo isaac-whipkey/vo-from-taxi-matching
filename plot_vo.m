@@ -29,7 +29,7 @@ legend("Camera", "Truth"); title("Speed, step " + step)
 figure
 plot(time, vo.yaw_dps, "LineWidth", 1); hold on
 plot(time, tr.yaw_dps, "Color", [1 0.5 0], "LineWidth", 1)
-grid on; xlabel("Time (s)"); ylabel("Yaw rate (deg/s, + = right)")
+grid on; xlabel("Time (s)"); ylabel("Yaw rate (deg/s, pos. = right)")
 legend("Camera", "Truth"); title("Yaw rate, step " + step)
 
 %% 3. Errors (camera - truth)
